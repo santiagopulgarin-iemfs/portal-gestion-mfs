@@ -92,16 +92,8 @@ function conectar(){
   }).catch(function(){});
   window.claude.use("db").then(function(d){
     if(!d){sinDb();return;}
-    db=d;docRef=db.doc("tablero/principal");actRef=db.doc("tablero/actividades");dgRef=db.doc("tablero/direcciones");caRef=db.doc("tablero/cargas");poaRef=db.doc("tablero/poa");
-    poaRef.onSnapshot(function(snap){
-      if(snap.metadata&&snap.metadata.hasPendingWrites)return;
-      poaLoaded=true;
-      if(poaDirty||poaSaving)return;
-      if(snap.exists)adoptPoa(snap.data());
-      else if(!ui.editPoa&&!ui.editPer)renderPoa();
-    },function(){
-      poa=poaLsRead()||poaVacio();poaLoaded=true;renderPoa();
-    });
+    db=d;docRef=db.doc("tablero/principal");actRef=db.doc("tablero/actividades");dgRef=db.doc("tablero/direcciones");caRef=db.doc("tablero/cargas");
+    suscribirPoaAnios();
     caRef.onSnapshot(function(snap){
       if(snap.metadata&&snap.metadata.hasPendingWrites)return;
       caLoaded=true;
@@ -234,7 +226,7 @@ function aniosActs(){var y=[];acts.items.forEach(function(a){var v=a.fecha.slice
 function actLsWrite(){try{localStorage.setItem(ACT_LS,JSON.stringify(acts));}catch(e){}}
 function actLsRead(){try{var r=localStorage.getItem(ACT_LS);return r?normActs(JSON.parse(r)):null;}catch(e){return null;}}
 /* sin base de datos (quien abre el enlace sin iniciar sesión en Claude): se avisa en vez de mostrar el portal vacío */
-function sinDb(){mode="local";ui.conexion="sinCuenta";state=lsRead()||vacio();acts=actLsRead()||{items:[]};actLoaded=true;dg=dgLsRead()||dgVacio();dgLoaded=true;ca=caLsRead()||caVacio();caLoaded=true;poa=poaLsRead()||poaVacio();poaLoaded=true;render();renderActs();renderDg();renderCa();renderPoa();}
+function sinDb(){mode="local";ui.conexion="sinCuenta";state=lsRead()||vacio();acts=actLsRead()||{items:[]};actLoaded=true;dg=dgLsRead()||dgVacio();dgLoaded=true;ca=caLsRead()||caVacio();caLoaded=true;poaAnios=[POA_ANIO_LEGADO];ui.poaAnio=POA_ANIO_LEGADO;poa=poaLsRead(POA_ANIO_LEGADO)||poaVacio();if(!poa.anio)poa.anio=POA_ANIO_LEGADO;poaLoaded=true;render();renderActs();renderDg();renderCa();renderPoa();}
 /* si llegó un cambio remoto mientras se editaba, se parte de esa versión para no pisarla */
 function baseActs(){if(actPending){acts=actPending;actPending=null;}}
 function commitActs(){
@@ -643,10 +635,12 @@ function guardarCa(f){
 }
 function initCa(){var v=null;try{v=localStorage.getItem(CAV_LS);}catch(e){}ui.caView=(v==="docente"||v==="grupo")?v:"matriz";}
 
-/* ---------- Plan operativo anual (doc aparte: tablero/poa) ---------- */
-var POA_LS="tablero-poa-v1",POAM_LS="tablero-poa-mes-v1";
+/* ---------- Plan operativo anual (doc por año: tablero/poa = año legado, tablero/poa_<año> = los demás) ---------- */
+var POA_LS="tablero-poa-v1",POAM_LS="tablero-poa-mes-v1",POA_ANIO_LS="tablero-poa-anio-v1";
+var POA_ANIO_LEGADO="2026"; /* único año que vive en "tablero/poa" sin sufijo; nace antes de existir el selector */
 function poaVacio(){return {anio:"",items:[],periodicas:[],notas:[]};}
 var poa=poaVacio(),poaRef=null,poaDirty=false,poaSaving=false,poaTimer=null,poaLast="",poaPending=null,poaLoaded=false;
+var poaAnios=[POA_ANIO_LEGADO],poaUnsub=null;
 var POA_K=["semana","actividad","asistentes","hora","sede","lugar","responsables"],PER_K=["actividad","periodicidad","horario","observacion","responsable","seguimiento"];
 function normPoa(d){
   d=d||{};
@@ -656,8 +650,47 @@ function normPoa(d){
     periodicas:lim(d.periodicas,PER_K),
     notas:lim(d.notas,["mes","semana","texto"])};
 }
-function poaLsWrite(){try{localStorage.setItem(POA_LS,JSON.stringify(poa));}catch(e){}}
-function poaLsRead(){try{var r=localStorage.getItem(POA_LS);return r?normPoa(JSON.parse(r)):null;}catch(e){return null;}}
+function poaLsKey(anio){return anio&&anio!==POA_ANIO_LEGADO?POA_LS+"-"+anio:POA_LS;}
+function poaLsWrite(){try{localStorage.setItem(poaLsKey(poa.anio||ui.poaAnio),JSON.stringify(poa));}catch(e){}}
+function poaLsRead(anio){try{var r=localStorage.getItem(poaLsKey(anio||ui.poaAnio));return r?normPoa(JSON.parse(r)):null;}catch(e){return null;}}
+function poaDocKey(anio){return anio&&anio!==POA_ANIO_LEGADO?"tablero/poa_"+anio:"tablero/poa";}
+function poaAnioInicial(lista){
+  var guardado=null;try{guardado=localStorage.getItem(POA_ANIO_LS);}catch(e){}
+  if(guardado&&lista.indexOf(guardado)>=0)return guardado;
+  var hoy=hoyISO().slice(0,4);
+  return lista.indexOf(hoy)>=0?hoy:lista[lista.length-1];
+}
+/* (re)suscribe el doc del POA al año pedido; se usa al conectar y al cambiar de año desde la UI */
+function suscribirPoa(anio){
+  ui.poaAnio=anio;ui.poaMes=null;
+  try{localStorage.setItem(POA_ANIO_LS,anio);localStorage.removeItem(POAM_LS);}catch(e){}
+  if(poaUnsub){poaUnsub();poaUnsub=null;}
+  poaLoaded=false;poaDirty=false;poaSaving=false;poaLast="";poaPending=null;
+  poa=poaVacio();poa.anio=anio;
+  poaRef=db.doc(poaDocKey(anio));
+  poaUnsub=poaRef.onSnapshot(function(snap){
+    if(snap.metadata&&snap.metadata.hasPendingWrites)return;
+    poaLoaded=true;
+    if(poaDirty||poaSaving)return;
+    if(snap.exists)adoptPoa(snap.data());
+    else{poa=poaVacio();poa.anio=anio;if(!ui.editPoa&&!ui.editPer)renderPoa();}
+  },function(){
+    poa=poaLsRead(anio)||poaVacio();poa.anio=anio;poaLoaded=true;renderPoa();
+  });
+}
+/* índice de años disponibles (tablero/poa_anios = {lista:["2026","2027",…]}); si no existe, solo el legado */
+function suscribirPoaAnios(){
+  db.doc("tablero/poa_anios").onSnapshot(function(snap){
+    var d=snap.exists?snap.data():null,lista=d&&Array.isArray(d.lista)&&d.lista.length?d.lista.map(String):[POA_ANIO_LEGADO];
+    poaAnios=lista;
+    if(!ui.poaAnio||lista.indexOf(ui.poaAnio)<0)suscribirPoa(poaAnioInicial(lista));
+    renderPoa();
+  },function(){
+    poaAnios=[POA_ANIO_LEGADO];
+    if(!ui.poaAnio)suscribirPoa(POA_ANIO_LEGADO);
+    renderPoa();
+  });
+}
 function basePoa(){if(poaPending){poa=poaPending;poaPending=null;}}
 function commitPoa(){
   renderPoa(); poaLsWrite();
@@ -766,6 +799,14 @@ function renderPoa(){
   ["todas","pend"].forEach(function(k){$("poap-"+k).setAttribute("aria-pressed",String((ui.poaPend||"todas")===k));});
   var orden=poaOrden(),prox=orden.find(function(a){return a.fecha&&a.fecha>=hoy;})||null;
   $("poa-resumen").textContent=!n?"":(prox?"Próxima: "+prox.actividad+" · "+diaNombre(prox.fecha)+" "+fechaLarga(prox.fecha):"Sin actividades próximas");
+  /* selector de año: se oculta solo mientras exista un único año cargado */
+  var elAnios=$("poa-anios");
+  if(elAnios){
+    elAnios.hidden=poaAnios.length<2;
+    elAnios.innerHTML=poaAnios.map(function(y){
+      return '<button class="mesb" data-act="poaAnio" data-v="'+esc(y)+'" aria-pressed="'+(y===(ui.poaAnio||poa.anio))+'">'+esc(y)+'</button>';
+    }).join("");
+  }
   /* selector de meses con conteo; el mes en curso lleva un borde */
   var cuenta={};poa.items.forEach(function(a){var k=a.fecha.slice(0,7);cuenta[k]=(cuenta[k]||0)+1;});
   var anio=poa.anio||(orden[0]&&orden[0].fecha.slice(0,4))||hoy.slice(0,4);
@@ -1073,6 +1114,7 @@ document.addEventListener("click",function(ev){
       ui.nuevo=ip;renderBoard();var pe2=$("pr-"+ip);if(pe2&&pe2.scrollIntoView){try{pe2.scrollIntoView({behavior:"smooth",block:"center"});}catch(e){}}
       setTimeout(function(){if(ui.nuevo===ip){ui.nuevo=null;renderBoard();}},2500);return;
     case "irDoc":ui.sel=did;render();var wd=$("docentes");if(wd&&wd.scrollIntoView){try{wd.scrollIntoView({behavior:"smooth",block:"start"});}catch(e){}}return;
+    case "poaAnio":if(b.dataset.v!==ui.poaAnio&&!ui.editPoa&&!ui.editPer){ui.poaFilter="";var paf=$("poa-filtro");if(paf)paf.value="";suscribirPoa(b.dataset.v);renderPoa();}return;
     case "poaMes":ui.poaMes=b.dataset.v;ui.poaFilter="";var pff=$("poa-filtro");if(pff)pff.value="";try{localStorage.setItem(POAM_LS,ui.poaMes);}catch(e){}if(!ui.editPoa)renderPoa();return;
     case "poaPend":ui.poaPend=b.dataset.v;if(!ui.editPoa)renderPoa();return;
     case "editPoa":ui.editPoa=b.dataset.id;ui.editPer=null;ui.confirm=null;ui.poaFocus="ep-actividad-"+b.dataset.id;renderPoa();return;
